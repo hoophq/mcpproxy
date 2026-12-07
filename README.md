@@ -162,7 +162,8 @@ embed the gateway and supply their own implementations of:
 `inspect.Hooks.Redact` masks string values, never object keys, in
 `tools/call`, `resources/read` and `tasks/result` results: `content[].text`,
 `content[].resource.text`, `contents[].text` and every string of
-`structuredContent`. A client that matches keys without case could read a
+`structuredContent`; and in `prompts/get` results: `messages[].content.text`
+and `messages[].content.resource.text`. A client that matches keys without case could read a
 value the hook never saw, so a result is withheld when the response, the
 result, a content entry or its resource repeats a key or spells `result`,
 `content`, `contents`, `structuredContent`, `text` or `resource` another way.

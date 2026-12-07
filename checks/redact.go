@@ -31,7 +31,8 @@ var (
 
 // Redactor masks sensitive strings in tools/call, resources/read and
 // tasks/result results: content[].text, content[].resource.text,
-// contents[].text and every string value of structuredContent. Object keys
+// contents[].text and every string value of structuredContent; and in
+// prompts/get results: messages[].content.text and its resource.text. Object keys
 // and other fields are structural, and rewriting them would break the
 // protocol. A client that matches keys without case could read a value the
 // redactor did not, so a repeated key, or one that only folds to a key read
@@ -59,8 +60,11 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 	if !m.Env.IsResponse() || m.Env.Error != nil || len(m.Env.Result) == 0 {
 		return inspect.AllowAll
 	}
+	fields := []string{"content", "contents", "structuredContent"}
 	switch m.CorrelatedMethod {
 	case mcp.MethodToolsCall, mcp.MethodResourcesRead, mcp.MethodTasksResult:
+	case mcp.MethodPromptsGet:
+		fields = []string{"messages"}
 	default:
 		return inspect.AllowAll
 	}
@@ -72,14 +76,14 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 	if err := json.Unmarshal(m.Env.Result, &result); err != nil {
 		return r.deny(ctx, s, m, errRedactShape)
 	}
-	if mcp.ExactKeys(m.Env.Result, result, "content", "contents", "structuredContent") != nil {
+	if mcp.ExactKeys(m.Env.Result, result, fields...) != nil {
 		return r.deny(ctx, s, m, errRedactKeys)
 	}
 
 	w := &walker{ctx: ctx, redact: r.redact}
 	total := 0
 	var masked []string
-	for _, field := range []string{"content", "contents", "structuredContent"} {
+	for _, field := range fields {
 		raw, ok := result[field]
 		if !ok {
 			continue
@@ -87,9 +91,12 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 		var out json.RawMessage
 		var n int
 		var err error
-		if field == "structuredContent" {
+		switch field {
+		case "structuredContent":
 			out, n, err = w.values(raw)
-		} else {
+		case "messages":
+			out, n, err = w.array(raw, w.message)
+		default:
 			out, n, err = w.array(raw, w.item)
 		}
 		if err != nil {
@@ -164,6 +171,23 @@ func (w *walker) item(raw json.RawMessage) (json.RawMessage, int, error) {
 			fields["resource"] = out
 		}
 		return n + rn, nil
+	})
+}
+
+// message masks the content of one prompts/get message, a single content
+// entry.
+func (w *walker) message(raw json.RawMessage) (json.RawMessage, int, error) {
+	return w.object(raw, []string{"content"}, func(fields map[string]json.RawMessage) (int, error) {
+		c, ok := fields["content"]
+		if !ok {
+			return 0, nil
+		}
+		out, n, err := w.item(c)
+		if err != nil || n == 0 {
+			return 0, err
+		}
+		fields["content"] = out
+		return n, nil
 	})
 }
 
