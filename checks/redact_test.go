@@ -482,3 +482,95 @@ func TestRedactDeniesWhenCanceledDuringTheLastHookCall(t *testing.T) {
 		t.Fatalf("verdict = %s (%q), want Deny on cancel", verdictString(got.Verdict), got.Reason)
 	}
 }
+
+// prompts/get carries messages, each with one content entry: its text and the
+// text of an embedded resource come back masked, the rest as sent.
+func TestRedactPromptsGet(t *testing.T) {
+	s, rec, ctx := newSession(t), &recorder{}, context.Background()
+	r := NewRedactor(inspect.Hooks{Redact: maskSecret}, rec)
+	msg := responseMsg(t, mcp.MethodPromptsGet, "", map[string]any{
+		"messages": []any{
+			map[string]any{"role": "user", "content": textItem("brief on SECRET")},
+			map[string]any{"role": "assistant", "content": map[string]any{"type": "resource", "resource": map[string]any{"uri": "u", "text": "pw=SECRET"}}},
+			map[string]any{"role": "user", "content": map[string]any{"type": "image", "data": "AAA"}},
+		},
+	})
+	if got := r.Inspect(ctx, s, msg); got.Verdict != inspect.Allow {
+		t.Fatalf("verdict = %s (%q), want Allow", verdictString(got.Verdict), got.Reason)
+	}
+	want := `{"messages":[{"content":{"text":"brief on [REDACTED]","type":"text"},"role":"user"},` +
+		`{"content":{"resource":{"text":"pw=[REDACTED]","uri":"u"},"type":"resource"},"role":"assistant"},` +
+		`{"content":{"data":"AAA","type":"image"},"role":"user"}]}`
+	if got := strings.TrimSpace(string(msg.Env.Result)); got != want {
+		t.Errorf("result = %s\nwant      %s", got, want)
+	}
+	if ev, ok := rec.last(audit.EventRedacted); !ok || ev.Fields["redactions"] != 2 || ev.Fields["field"] != "messages" ||
+		ev.Fields["method"] != mcp.MethodPromptsGet {
+		t.Errorf("redaction event %+v", ev)
+	}
+}
+
+// A response with an error and a result goes out with both fields, so the
+// result is withheld as if the error were absent. An error alone passes.
+func TestRedactDeniesAResponseWithAnErrorAndAResult(t *testing.T) {
+	const errField = `"error":{"code":-32603,"message":"boom"}`
+	for _, c := range []struct {
+		method, body string
+		deny         bool
+	}{
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":{"messages":[{"role":"user","content":{"type":"text","text":"SECRET"}}]}}`, true},
+		{mcp.MethodToolsCall, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":{"content":[{"type":"text","text":"SECRET"}]}}`, true},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"Result":{"messages":[{"role":"user","content":{"type":"text","text":"SECRET"}}]}}`, true},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":null}`, false},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `}`, false},
+	} {
+		t.Run(c.body, func(t *testing.T) {
+			env, err := jsonrpc.Parse([]byte(c.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &recorder{}
+			r := NewRedactor(inspect.Hooks{Redact: maskSecret}, rec)
+			got := r.Inspect(context.Background(), newSession(t), &inspect.Msg{Dir: inspect.S2C, CorrelatedMethod: c.method, Env: env})
+			if !c.deny {
+				if got.Verdict != inspect.Allow {
+					t.Fatalf("verdict = %s (%q), want Allow", verdictString(got.Verdict), got.Reason)
+				}
+				return
+			}
+			if got.Verdict != inspect.Deny || got.Reply == nil {
+				t.Fatalf("verdict = %s, want Deny with a reply", verdictString(got.Verdict))
+			}
+			out, err := got.Reply.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(out), "SECRET") || got.Reply.Result != nil {
+				t.Errorf("reply carries the result: %s", out)
+			}
+			if ev, ok := rec.last(audit.EventToolDenied); !ok || ev.Fields["method"] != c.method {
+				t.Errorf("denial event %+v, want method %s", ev, c.method)
+			}
+		})
+	}
+}
+
+func TestRedactDeniesAPromptsGetResultItCannotRead(t *testing.T) {
+	r := NewRedactor(inspect.Hooks{Redact: maskSecret}, &recorder{})
+	for _, c := range []struct{ result, cause string }{
+		{`{"Messages":[{"role":"user","content":{"type":"text","text":"SECRET"}}]}`, errRedactKeys.Error()},
+		{`{"messages":[{"role":"user","Content":{"type":"text","text":"SECRET"}}]}`, errRedactKeys.Error()},
+		{`{"messages":[{"role":"user","content":{"type":"text","TEXT":"SECRET"}}]}`, errRedactKeys.Error()},
+		{`{"messages":{"role":"user","content":{"type":"text","text":"SECRET"}}}`, errRedactShape.Error()},
+		{`{"messages":[{"role":"user","content":[{"type":"text","text":"SECRET"}]}]}`, errRedactShape.Error()},
+	} {
+		t.Run(c.result, func(t *testing.T) {
+			msg := &inspect.Msg{Dir: inspect.S2C, CorrelatedMethod: mcp.MethodPromptsGet,
+				Env: &jsonrpc.Message{JSONRPC: "2.0", ID: rawID("9"), Result: json.RawMessage(c.result)}}
+			got := r.Inspect(context.Background(), newSession(t), msg)
+			if got.Verdict != inspect.Deny || !strings.Contains(got.Reason, c.cause) {
+				t.Errorf("verdict = %s (%q), want Deny for %s", verdictString(got.Verdict), got.Reason, c.cause)
+			}
+		})
+	}
+}
