@@ -504,8 +504,54 @@ func TestRedactPromptsGet(t *testing.T) {
 	if got := strings.TrimSpace(string(msg.Env.Result)); got != want {
 		t.Errorf("result = %s\nwant      %s", got, want)
 	}
-	if ev, ok := rec.last(audit.EventRedacted); !ok || ev.Fields["redactions"] != 2 || ev.Fields["field"] != "messages" {
+	if ev, ok := rec.last(audit.EventRedacted); !ok || ev.Fields["redactions"] != 2 || ev.Fields["field"] != "messages" ||
+		ev.Fields["method"] != mcp.MethodPromptsGet {
 		t.Errorf("redaction event %+v", ev)
+	}
+}
+
+// A response with an error and a result goes out with both fields, so the
+// result is withheld as if the error were absent. An error alone passes.
+func TestRedactDeniesAResponseWithAnErrorAndAResult(t *testing.T) {
+	const errField = `"error":{"code":-32603,"message":"boom"}`
+	for _, c := range []struct {
+		method, body string
+		deny         bool
+	}{
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":{"messages":[{"role":"user","content":{"type":"text","text":"SECRET"}}]}}`, true},
+		{mcp.MethodToolsCall, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":{"content":[{"type":"text","text":"SECRET"}]}}`, true},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"Result":{"messages":[{"role":"user","content":{"type":"text","text":"SECRET"}}]}}`, true},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `,"result":null}`, false},
+		{mcp.MethodPromptsGet, `{"jsonrpc":"2.0","id":9,` + errField + `}`, false},
+	} {
+		t.Run(c.body, func(t *testing.T) {
+			env, err := jsonrpc.Parse([]byte(c.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &recorder{}
+			r := NewRedactor(inspect.Hooks{Redact: maskSecret}, rec)
+			got := r.Inspect(context.Background(), newSession(t), &inspect.Msg{Dir: inspect.S2C, CorrelatedMethod: c.method, Env: env})
+			if !c.deny {
+				if got.Verdict != inspect.Allow {
+					t.Fatalf("verdict = %s (%q), want Allow", verdictString(got.Verdict), got.Reason)
+				}
+				return
+			}
+			if got.Verdict != inspect.Deny || got.Reply == nil {
+				t.Fatalf("verdict = %s, want Deny with a reply", verdictString(got.Verdict))
+			}
+			out, err := got.Reply.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(out), "SECRET") || got.Reply.Result != nil {
+				t.Errorf("reply carries the result: %s", out)
+			}
+			if ev, ok := rec.last(audit.EventToolDenied); !ok || ev.Fields["method"] != c.method {
+				t.Errorf("denial event %+v, want method %s", ev, c.method)
+			}
+		})
 	}
 }
 

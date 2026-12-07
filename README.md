@@ -163,14 +163,17 @@ embed the gateway and supply their own implementations of:
 `tools/call`, `resources/read` and `tasks/result` results: `content[].text`,
 `content[].resource.text`, `contents[].text` and every string of
 `structuredContent`; and in `prompts/get` results: `messages[].content.text`
-and `messages[].content.resource.text`. A client that matches keys without case could read a
-value the hook never saw, so a result is withheld when the response, the
-result, a content entry or its resource repeats a key or spells `result`,
-`content`, `contents`, `structuredContent`, `text` or `resource` another way.
-A result that is not an object, or one of those fields of an unexpected type
-(a `content` that is not an array, a `text` that is not a string), is withheld
-too. A `null` in any of those places carries no text and passes. Duplicate
-keys inside `structuredContent` are masked.
+and `messages[].content.resource.text`. A client that matches keys without
+case could read a value the hook never saw, so a result is withheld when the
+response, the result, a message, a content entry or its resource repeats a
+key or spells `result`, `content`, `contents`, `structuredContent`,
+`messages`, `text` or `resource` another way. A result that is not an object,
+or one of those fields of an unexpected type, is withheld too: a result-level
+`content`, `contents` or `messages` that is not an array, a message `content`
+that is not an object, a `text` that is not a string. A `null` in any of
+those places carries no text and passes. A response that carries both a
+`result` and an `error` is withheld. Duplicate keys inside
+`structuredContent` are masked.
 
 The hook runs once per string, in turn: a `structuredContent` table of 1,000
 rows by 10 columns costs 10,000 calls. They share the request's

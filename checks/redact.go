@@ -27,6 +27,7 @@ var (
 	errRedactCanceled = errors.New("redaction canceled")
 	errRedactKeys     = errors.New("a result key repeats or differs in case")
 	errRedactShape    = errors.New("a result field has an unexpected type")
+	errRedactMixed    = errors.New("a response carries both a result and an error")
 )
 
 // Redactor masks sensitive strings in tools/call, resources/read and
@@ -36,8 +37,9 @@ var (
 // and other fields are structural, and rewriting them would break the
 // protocol. A client that matches keys without case could read a value the
 // redactor did not, so a repeated key, or one that only folds to a key read
-// here, denies the result. So do a field read here of an unexpected type and
-// a Redact hook error: unmasked text never reaches the client.
+// here, denies the result. So do a field read here of an unexpected type, a
+// response with both a result and an error, and a Redact hook error: unmasked
+// text never reaches the client.
 type Redactor struct {
 	redact func(ctx context.Context, text string) (string, int, error)
 	sink   audit.Sink
@@ -57,7 +59,7 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 	if r.redact == nil || m == nil || m.Env == nil || m.Dir != inspect.S2C {
 		return inspect.AllowAll
 	}
-	if !m.Env.IsResponse() || m.Env.Error != nil || len(m.Env.Result) == 0 {
+	if !m.Env.IsResponse() {
 		return inspect.AllowAll
 	}
 	fields := []string{"content", "contents", "structuredContent"}
@@ -71,6 +73,17 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 
 	if _, ok := m.Env.FoldedField(); ok {
 		return r.deny(ctx, s, m, errRedactKeys)
+	}
+	hasResult := len(m.Env.Result) > 0 && !bytes.Equal(m.Env.Result, []byte("null"))
+	if m.Env.Error != nil {
+		// Marshal re-emits both fields, and a client may read the result.
+		if hasResult {
+			return r.deny(ctx, s, m, errRedactMixed)
+		}
+		return inspect.AllowAll
+	}
+	if !hasResult {
+		return inspect.AllowAll
 	}
 	var result map[string]json.RawMessage
 	if err := json.Unmarshal(m.Env.Result, &result); err != nil {
@@ -119,7 +132,7 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 	m.Env.Result = out
 	emit(ctx, r.sink, s, audit.Event{
 		Type: audit.EventRedacted, Backend: m.Backend, Tool: m.CorrelatedTool,
-		Rule: NameRedact, Fields: map[string]any{"redactions": total, "field": strings.Join(masked, ",")},
+		Rule: NameRedact, Fields: map[string]any{"redactions": total, "field": strings.Join(masked, ","), "method": m.CorrelatedMethod},
 	})
 	return inspect.AllowAll
 }
@@ -127,7 +140,7 @@ func (r *Redactor) Inspect(ctx context.Context, s inspect.Session, m *inspect.Ms
 // deny withholds the result. The reason is one of the fixed errRedact* texts.
 func (r *Redactor) deny(ctx context.Context, s inspect.Session, m *inspect.Msg, err error) inspect.Decision {
 	cause := errRedactHook
-	for _, known := range []error{errRedactDepth, errRedactCanceled, errRedactKeys, errRedactShape} {
+	for _, known := range []error{errRedactDepth, errRedactCanceled, errRedactKeys, errRedactShape, errRedactMixed} {
 		if errors.Is(err, known) {
 			cause = known
 		}
@@ -135,7 +148,7 @@ func (r *Redactor) deny(ctx context.Context, s inspect.Session, m *inspect.Msg, 
 	reason := "result withheld: " + cause.Error()
 	emit(ctx, r.sink, s, audit.Event{
 		Type: audit.EventToolDenied, Backend: m.Backend, Tool: m.CorrelatedTool,
-		Rule: NameRedact, Reason: reason,
+		Rule: NameRedact, Reason: reason, Fields: map[string]any{"method": m.CorrelatedMethod},
 	})
 	return inspect.Denyf(m.Env, jsonrpc.CodePolicyDenied, NameRedact, reason)
 }
