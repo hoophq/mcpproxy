@@ -103,6 +103,13 @@ servers:
     transport: streamable-http
     auth: oauth
 
+  healthvietnam:
+    description: Medical guides and WHO Asia-Pacific clinical calculators (official)
+    url: https://healthvietnam.com/mcp
+    transport: streamable-http
+    auth: none
+    notes: read-only, no authentication required; exposes 11 clinical and health reference tools
+
   hubspot:
     description: HubSpot CRM (official)
     url: https://mcp.hubspot.com
